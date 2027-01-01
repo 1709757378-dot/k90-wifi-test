@@ -1,4 +1,5 @@
 name: K90 Wi-Fi diagnostics
+run-name: K90 Wi-Fi diagnostics v2
 
 on:
   workflow_dispatch:
@@ -40,6 +41,12 @@ jobs:
           command -v gmake || brew install make
           command -v gpatch || brew install gpatch
           command -v unifdef || brew install unifdef
+          if ! command -v nproc >/dev/null; then
+            cpu_tools="$(mktemp -d "$RUNNER_TEMP/k90-cpu.XXXXXX")"
+            printf '%s\n' '#!/bin/sh' 'exec /usr/sbin/sysctl -n hw.logicalcpu' > "$cpu_tools/nproc"
+            chmod +x "$cpu_tools/nproc"
+            echo "$cpu_tools" >> "$GITHUB_PATH"
+          fi
           echo "$(brew --prefix gpatch)/libexec/gnubin" >> "$GITHUB_PATH"
           gmake --version
           python3 --version
@@ -383,6 +390,12 @@ jobs:
         working-directory: kernel
         run: |
           set -euo pipefail
+          cpu_count="$(nproc)"
+          if ! [[ "$cpu_count" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::nproc returned an invalid CPU count ($cpu_count)"
+            exit 1
+          fi
+          echo "XNU: nproc=$cpu_count, --jobs=$((cpu_count + 1))"
           NO_WIFI=1 xnu26/build-macos.sh exporthdrs installhdrs
           xnu26/deps-macos.sh --stage2
 
