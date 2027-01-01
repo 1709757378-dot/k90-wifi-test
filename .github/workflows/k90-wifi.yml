@@ -1,5 +1,5 @@
 name: K90 Wi-Fi diagnostics
-run-name: K90 Wi-Fi diagnostics v2
+run-name: K90 Wi-Fi diagnostics v3
 
 on:
   workflow_dispatch:
@@ -403,7 +403,22 @@ jobs:
         working-directory: kernel
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          script = Path("tools/mk-ath12k.sh")
+          source = script.read_text()
+          original = 'patch -s --fuzz=0 --no-backup-if-mismatch -d src/ath12k -p1 < "$p"'
+          replacement = (
+              'echo "Applying ath12k patch: $(basename "$p")"\n\t\t'
+              'git -C "$ROOT" apply --verbose -p1 --directory=xnu-deps/build/ath12k/src/ath12k < "$p"'
+          )
+          if source.count(original) != 1:
+              raise SystemExit("Unexpected ath12k patch command. Check the pinned kernel revision.")
+          script.write_text(source.replace(original, replacement))
+          PY
+          bash -n tools/mk-ath12k.sh
           tools/mk-ath12k.sh
+          grep -Fq 'The P2P interface owns its scan link until remove_interface.' xnu-deps/build/ath12k/src/ath12k/mac.c
           test -s xnu-deps/build/ath12k/out/ath12k.o
           grep -Fx lx_os_tx_status xnu-deps/build/ath12k/out/undefined.txt
           df -h .
