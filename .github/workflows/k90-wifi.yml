@@ -1,0 +1,435 @@
+name: K90 Wi-Fi diagnostics
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: k90-wifi-diagnostics
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    env:
+      KERNEL_REPO: https://github.com/iola1999/hackios-xnu-kernel-redmi-k90-annibale.git
+      KERNEL_REV: '1ddda4fb6aae893c7ec7a99844e220931d760dad'
+      PATCH_SHA256: '86f2dc540d545aa770e595736cb504e1e43606cd649e49828025d24e12cc1ffd'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Select Xcode 26 and check build tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          for app in /Applications/Xcode_26.5.app /Applications/Xcode_26.6.app /Applications/Xcode_26*.app; do
+            if [[ -d "$app/Contents/Developer" ]]; then
+              export DEVELOPER_DIR="$app/Contents/Developer"
+              echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+          xcodebuild -version
+          [[ "$(xcrun --sdk iphoneos --show-sdk-version)" == 26.* ]]
+          xcrun --sdk iphoneos --show-sdk-path
+          command -v gmake || brew install make
+          command -v gpatch || brew install gpatch
+          command -v unifdef || brew install unifdef
+          echo "$(brew --prefix gpatch)/libexec/gnubin" >> "$GITHUB_PATH"
+          gmake --version
+          python3 --version
+          df -h .
+
+      - name: Fetch the v0.3.15 kernel sources
+        run: |
+          set -euo pipefail
+          git init -q kernel
+          git -C kernel fetch --no-tags --depth=1 "$KERNEL_REPO" "$KERNEL_REV"
+          git -C kernel checkout --quiet --detach FETCH_HEAD
+          test "$(git -C kernel rev-parse HEAD)" = "$KERNEL_REV"
+
+      - name: Apply and test the Wi-Fi counters
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          patch_file="$RUNNER_TEMP/wifi-tx-diagnostics.patch"
+          python3 - "$patch_file" <<'PY'
+          from pathlib import Path
+          import sys
+          lines = [
+              "diff --git a/xnu/files/bsd/dev/annibale/annibale_lx.c b/xnu/files/bsd/dev/annibale/annibale_lx.c",
+              "--- a/xnu/files/bsd/dev/annibale/annibale_lx.c",
+              "+++ b/xnu/files/bsd/dev/annibale/annibale_lx.c",
+              "@@ -406,6 +406,9 @@",
+              " static uint32_t lx_queue_in, lx_queue_out;      /* frames put in and taken out, counted from the start */",
+              " static uint64_t lx_queue_dropped;",
+              " static bool lx_sending, lx_draining, lx_queue_sleeping;",
+              "+static struct lx_tx_counts {",
+              "+\tunsigned long long submitted, enetdown, enobufs, other, rejected, copy_failed;",
+              "+} lx_tx;",
+              " ",
+              " static void",
+              " lx_queue_runs(__unused void *parameter, __unused wait_result_t result)",
+              "@@ -422,8 +425,14 @@",
+              " \t\tlx_sending = true;",
+              " \t\tframe = &lx_queue[lx_queue_out % LX_QUEUE];     /* (stays ours until lx_queue_out moves) */",
+              " \t\tlck_mtx_unlock(&lx_queue_lock);",
+              "-\t\tlx_transmit(frame->bytes, frame->length);",
+              "+\t\tint error = lx_transmit(frame->bytes, frame->length);",
+              " \t\tlck_mtx_lock(&lx_queue_lock);",
+              "+\t\tswitch (error) {",
+              "+\t\tcase 0:        lx_tx.submitted++; break;",
+              "+\t\tcase ENETDOWN: lx_tx.enetdown++; break;",
+              "+\t\tcase ENOBUFS:  lx_tx.enobufs++; break;",
+              "+\t\tdefault:       lx_tx.other++; break;",
+              "+\t\t}",
+              " \t\tlx_queue_out++;",
+              " \t\tlx_sending = false;",
+              " \t\tif (lx_draining) {",
+              "@@ -441,11 +450,13 @@",
+              " \tlck_mtx_lock(&lx_queue_lock);",
+              " \tif (length > ANNIBALE_NET_FRAME_MAX || lx_queue_in - lx_queue_out == LX_QUEUE) {",
+              " \t\tlx_queue_dropped++;",
+              "+\t\tlx_tx.rejected++;",
+              " \t\tlck_mtx_unlock(&lx_queue_lock);",
+              " \t\treturn false;",
+              " \t}",
+              " \tframe = &lx_queue[lx_queue_in % LX_QUEUE];",
+              " \tif (mbuf_copydata(packet, 0, length, frame->bytes) != 0) {",
+              "+\t\tlx_tx.copy_failed++;",
+              " \t\tlck_mtx_unlock(&lx_queue_lock);",
+              " \t\treturn false;",
+              " \t}",
+              "@@ -782,6 +793,51 @@",
+              " \treturn 0;",
+              " }",
+              " ",
+              "+static unsigned long long lx_tx_events[LX_TX_EVENT_COUNT];",
+              "+",
+              "+void",
+              "+lx_os_tx_status(enum lx_tx_event event)",
+              "+{",
+              "+\tif ((unsigned)event < LX_TX_EVENT_COUNT) {",
+              "+\t\t__atomic_fetch_add(&lx_tx_events[event], 1, __ATOMIC_RELAXED);",
+              "+\t}",
+              "+}",
+              "+",
+              "+static int",
+              "+annibale_wifi_tx_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,",
+              "+    struct sysctl_req *req)",
+              "+{",
+              "+\tchar text[448];",
+              "+\tunsigned long long events[LX_TX_EVENT_COUNT], flushed;",
+              "+\tunsigned depth, sending;",
+              "+\tstruct lx_tx_counts counts;",
+              "+",
+              "+\tlck_mtx_lock(&lx_queue_lock);",
+              "+\tcounts = lx_tx;",
+              "+\tflushed = lx_queue_dropped - counts.rejected;",
+              "+\tdepth = lx_queue_in - lx_queue_out;",
+              "+\tsending = lx_sending;",
+              "+\tlck_mtx_unlock(&lx_queue_lock);",
+              "+\tfor (unsigned index = 0; index < LX_TX_EVENT_COUNT; index++) {",
+              "+\t\tevents[index] = __atomic_load_n(&lx_tx_events[index], __ATOMIC_RELAXED);",
+              "+\t}",
+              "+\tint length = snprintf(text, sizeof(text),",
+              "+\t    \"depth=%u sending=%u rejected=%llu copy_failed=%llu flushed=%llu \"",
+              "+\t    \"submitted=%llu enetdown=%llu enobufs=%llu other=%llu \"",
+              "+\t    \"acked=%llu noack_sent=%llu unconfirmed=%llu unknown=%llu freed=%llu\",",
+              "+\t    depth, sending, counts.rejected, counts.copy_failed, flushed,",
+              "+\t    counts.submitted, counts.enetdown, counts.enobufs, counts.other,",
+              "+\t    events[LX_TX_ACKED], events[LX_TX_NOACK_SENT], events[LX_TX_UNCONFIRMED],",
+              "+\t    events[LX_TX_UNKNOWN], events[LX_TX_FREED]);",
+              "+\tif (length < 0 || (size_t)length >= sizeof(text)) {",
+              "+\t\treturn EOVERFLOW;",
+              "+\t}",
+              "+\treturn SYSCTL_OUT(req, text, (size_t)length + 1);",
+              "+}",
+              "+",
+              "+SYSCTL_PROC(_kern_annibale, OID_AUTO, wifi_tx, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,",
+              "+    NULL, 0, annibale_wifi_tx_sysctl, \"A\", \"Wi-Fi queue, driver handoff and radio TX status counters\");",
+              "+",
+              " static int",
+              " annibale_wifi_rings_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,",
+              "     struct sysctl_req *req)",
+              "diff --git a/xnu/files/bsd/sys/annibale_lx.h b/xnu/files/bsd/sys/annibale_lx.h",
+              "--- a/xnu/files/bsd/sys/annibale_lx.h",
+              "+++ b/xnu/files/bsd/sys/annibale_lx.h",
+              "@@ -79,6 +79,11 @@",
+              " void\t lx_os_net_attach(const unsigned char *address);\t/* there is a radio, and this is its address */",
+              " void\t lx_os_net_link(int up);\t\t\t\t/* frames can pass now (a network is joined) / no longer */",
+              " void\t lx_os_net_input(const unsigned char *frame, unsigned long length);\t/* an Ethernet frame has arrived */",
+              "+",
+              "+enum lx_tx_event {",
+              "+\tLX_TX_ACKED, LX_TX_NOACK_SENT, LX_TX_UNCONFIRMED, LX_TX_UNKNOWN, LX_TX_FREED, LX_TX_EVENT_COUNT",
+              "+};",
+              "+void\t lx_os_tx_status(enum lx_tx_event event);",
+              " const unsigned char *lx_os_awdl_address(void);",
+              " unsigned lx_os_awdl_services(unsigned char *buffer, unsigned capacity);",
+              " void     lx_os_awdl_hostname(char *label, unsigned capacity);",
+              "diff --git a/wifi/lx/src/lx_80211.c b/wifi/lx/src/lx_80211.c",
+              "--- a/wifi/lx/src/lx_80211.c",
+              "+++ b/wifi/lx/src/lx_80211.c",
+              "@@ -420,9 +420,24 @@",
+              " \t}",
+              " }",
+              " ",
+              "+static void",
+              "+lx_report_tx_status(const struct ieee80211_tx_info *info)",
+              "+{",
+              "+\tif (info == NULL) {",
+              "+\t\tlx_os_tx_status(LX_TX_UNKNOWN);",
+              "+\t} else if (info->flags & IEEE80211_TX_STAT_ACK) {",
+              "+\t\tlx_os_tx_status(LX_TX_ACKED);",
+              "+\t} else if (info->flags & IEEE80211_TX_STAT_NOACK_TRANSMITTED) {",
+              "+\t\tlx_os_tx_status(LX_TX_NOACK_SENT);",
+              "+\t} else {",
+              "+\t\tlx_os_tx_status(LX_TX_UNCONFIRMED);",
+              "+\t}",
+              "+}",
+              "+",
+              " void",
+              " linuxkpi_ieee80211_tx_status(struct ieee80211_hw *hw, struct sk_buff *skb)",
+              " {",
+              "+\tlx_report_tx_status(IEEE80211_SKB_CB(skb));",
+              " \tif (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_TX_OFFCHAN) {",
+              " \t\tlx_tell(\"lx: off-channel %s TX: %u bytes, firmware success %u\\n\",",
+              " \t\t    (skb->data[0] & 0x0c) == 8 ? \"data\" : \"management\", skb->len,",
+              "@@ -437,6 +452,7 @@",
+              " linuxkpi_ieee80211_tx_status_ext(struct ieee80211_hw *hw, struct ieee80211_tx_status *status)",
+              " {",
+              " \tif (status->skb != NULL) {",
+              "+\t\tlx_report_tx_status(status->info);",
+              " \t\thandshake_sent(status->skb, status->info != NULL && (status->info->flags & IEEE80211_TX_STAT_ACK) ?",
+              " \t\t    \"was acknowledged\" : \"WAS NOT ACKNOWLEDGED\");",
+              " \t\tdev_kfree_skb_any(status->skb);",
+              "@@ -446,6 +462,9 @@",
+              " void",
+              " linuxkpi_ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *skb, int status)",
+              " {",
+              "+\tif (skb != NULL) {",
+              "+\t\tlx_os_tx_status(LX_TX_FREED);",
+              "+\t}",
+              " \thandshake_sent(skb, \"WAS DROPPED by the driver\");",
+              " \tdev_kfree_skb_any(skb);",
+              " }",
+              "diff --git a/tools/tests/test-annibale-wifi-tx-report.py b/tools/tests/test-annibale-wifi-tx-report.py",
+              "new file mode 100644",
+              "--- /dev/null",
+              "+++ b/tools/tests/test-annibale-wifi-tx-report.py",
+              "@@ -0,0 +1,140 @@",
+              "+from pathlib import Path",
+              "+import subprocess",
+              "+import tempfile",
+              "+",
+              "+root = Path(__file__).resolve().parents[2]",
+              "+bridge = (root / \"xnu/files/bsd/dev/annibale/annibale_lx.c\").read_text()",
+              "+header = (root / \"xnu/files/bsd/sys/annibale_lx.h\").read_text()",
+              "+radio = (root / \"wifi/lx/src/lx_80211.c\").read_text()",
+              "+",
+              "+",
+              "+def section(source, start, stop):",
+              "+    offset = source.index(start)",
+              "+    return source[offset:source.index(stop, offset)]",
+              "+",
+              "+",
+              "+model = r'''",
+              "+#include <assert.h>",
+              "+#include <errno.h>",
+              "+#include <setjmp.h>",
+              "+#include <stdbool.h>",
+              "+#include <stdint.h>",
+              "+#include <stdio.h>",
+              "+#include <string.h>",
+              "+",
+              "+#ifndef __unused",
+              "+#define __unused __attribute__((unused))",
+              "+#endif",
+              "+#define LCK_MTX_DECLARE(name, group) int name",
+              "+#define ANNIBALE_NET_FRAME_MAX 1514",
+              "+#define LCK_SLEEP_DEFAULT 0",
+              "+#define THREAD_UNINT 0",
+              "+#define SYSCTL_OUT(req, text, length) publish(req, text, length)",
+              "+typedef const uint8_t *mbuf_t;",
+              "+typedef const void *event_t;",
+              "+typedef int wait_result_t;",
+              "+struct sysctl_oid { int unused; };",
+              "+struct sysctl_req { char value[448]; };",
+              "+static jmp_buf idle;",
+              "+static unsigned accepted, released, woken;",
+              "+static int outcomes[] = {0, ENETDOWN, ENOBUFS, EIO};",
+              "+static void lck_mtx_lock(int *lock) { assert(!(*lock)++); }",
+              "+static void lck_mtx_unlock(int *lock) { assert(!--*lock); }",
+              "+static void thread_wakeup(event_t event) { assert(event); woken++; }",
+              "+static void lck_mtx_sleep(int *lock, int mode, event_t event, int how) {",
+              "+    assert(*lock && event && !mode && !how);",
+              "+    lck_mtx_unlock(lock);",
+              "+    longjmp(idle, 1);",
+              "+}",
+              "+static int mbuf_copydata(mbuf_t packet, size_t offset, size_t length, void *dest) {",
+              "+    if (!packet) return EINVAL;",
+              "+    memcpy(dest, packet + offset, length);",
+              "+    return 0;",
+              "+}",
+              "+static int lx_transmit(const unsigned char *frame, unsigned long length);",
+              "+static void annibale_net_link_state(bool up) { assert(!up); }",
+              "+''' + section(header, 'enum lx_tx_event {', 'void\\t lx_os_tx_status')",
+              "+model += section(bridge, '#define LX_QUEUE', 'static struct annibale_net_link')",
+              "+model += section(bridge, 'void\\nlx_os_net_link(', 'void\\nlx_os_net_input(')",
+              "+model += r'''",
+              "+static int publish(struct sysctl_req *req, const char *text, size_t length) {",
+              "+    assert(!lx_queue_lock && length == strlen(text) + 1 && length <= sizeof(req->value));",
+              "+    memcpy(req->value, text, length);",
+              "+    return 0;",
+              "+}",
+              "+''' + section(bridge, 'static unsigned long long lx_tx_events', 'SYSCTL_PROC(_kern_annibale, OID_AUTO, wifi_tx,')",
+              "+model += r'''",
+              "+static int lx_transmit(const unsigned char *frame, unsigned long length) {",
+              "+    assert(!lx_queue_lock && lx_sending && accepted < 4);",
+              "+    assert(length == 1514 && frame[0] == accepted && frame[length - 1] == 42);",
+              "+    return outcomes[accepted++];",
+              "+}",
+              "+struct ieee80211_hw { int unused; };",
+              "+struct ieee80211_tx_info { unsigned flags; };",
+              "+struct sk_buff { struct ieee80211_tx_info info; unsigned len; uint8_t data[1]; };",
+              "+struct ieee80211_tx_status { struct sk_buff *skb; struct ieee80211_tx_info *info; };",
+              "+#define IEEE80211_SKB_CB(packet) (&(packet)->info)",
+              "+#define IEEE80211_TX_STAT_ACK 1",
+              "+#define IEEE80211_TX_STAT_NOACK_TRANSMITTED 2",
+              "+#define IEEE80211_TX_CTL_TX_OFFCHAN 4",
+              "+#define lx_tell(...) ((void)0)",
+              "+#define handshake_sent(...) ((void)0)",
+              "+static void dev_kfree_skb_any(struct sk_buff *packet) { if (packet) released++; }",
+              "+''' + section(radio, 'static void\\nlx_report_tx_status(', 'void\\nlinuxkpi_ieee80211_beacon_loss(')",
+              "+model += r'''",
+              "+int main(void) {",
+              "+    static struct lx_frame frames[LX_QUEUE];",
+              "+    uint8_t packet[1514] = {0};",
+              "+    struct sysctl_req req = {0};",
+              "+    lx_queue = frames;",
+              "+    lx_link_attached = true;",
+              "+    lx_queue_in = lx_queue_out = UINT32_MAX - 1;",
+              "+    packet[1513] = 42;",
+              "+    for (unsigned index = 0; index < 4; index++) {",
+              "+        packet[0] = index;",
+              "+        assert(lx_link_transmit(packet, sizeof(packet)));",
+              "+    }",
+              "+    if (setjmp(idle) == 0) lx_queue_runs(NULL, 0);",
+              "+    assert(accepted == 4 && lx_queue_in == lx_queue_out && !lx_sending);",
+              "+    assert(!lx_link_transmit(NULL, sizeof(packet)));",
+              "+    assert(!lx_link_transmit(packet, sizeof(packet) + 1));",
+              "+    for (unsigned index = 0; index < LX_QUEUE; index++) {",
+              "+        assert(lx_link_transmit(packet, sizeof(packet)));",
+              "+    }",
+              "+    assert(!lx_link_transmit(packet, sizeof(packet)));",
+              "+    assert(annibale_wifi_tx_sysctl(NULL, NULL, 0, &req) == 0);",
+              "+    assert(strstr(req.value, \"depth=256 sending=0 rejected=2 copy_failed=1 flushed=0 \"));",
+              "+    lx_os_net_link(false);",
+              "+    struct sk_buff buffer = {.info.flags = IEEE80211_TX_STAT_ACK};",
+              "+    struct ieee80211_tx_status event = {&buffer, &buffer.info};",
+              "+    linuxkpi_ieee80211_tx_status(NULL, &buffer);",
+              "+    buffer.info.flags = IEEE80211_TX_STAT_NOACK_TRANSMITTED;",
+              "+    linuxkpi_ieee80211_tx_status_ext(NULL, &event);",
+              "+    buffer.info.flags = 0;",
+              "+    linuxkpi_ieee80211_tx_status_ext(NULL, &event);",
+              "+    event.info = NULL;",
+              "+    linuxkpi_ieee80211_tx_status_ext(NULL, &event);",
+              "+    event.skb = NULL;",
+              "+    linuxkpi_ieee80211_tx_status_ext(NULL, &event);",
+              "+    linuxkpi_ieee80211_free_txskb(NULL, &buffer, 0);",
+              "+    assert(released == 5);",
+              "+    lx_os_tx_status(LX_TX_EVENT_COUNT);",
+              "+    assert(annibale_wifi_tx_sysctl(NULL, NULL, 0, &req) == 0);",
+              "+    assert(!strcmp(req.value, \"depth=0 sending=0 rejected=2 copy_failed=1 flushed=256 \"",
+              "+        \"submitted=1 enetdown=1 enobufs=1 other=1 \"",
+              "+        \"acked=1 noack_sent=1 unconfirmed=1 unknown=1 freed=1\"));",
+              "+    memset(&lx_tx, 0xff, sizeof(lx_tx));",
+              "+    lx_queue_dropped = UINT64_MAX - 1;",
+              "+    memset(lx_tx_events, 0xff, sizeof(lx_tx_events));",
+              "+    assert(annibale_wifi_tx_sysctl(NULL, NULL, 0, &req) == 0);",
+              "+    assert(strstr(req.value, \"freed=18446744073709551615\"));",
+              "+    puts(\"Wi-Fi TX report: queue, wraparound, errors, callbacks and bounds passed\");",
+              "+}",
+              "+'''",
+              "+",
+              "+with tempfile.TemporaryDirectory() as temp:",
+              "+    binary = Path(temp) / \"wifi-tx-report\"",
+              "+    subprocess.run([\"cc\", \"-std=gnu11\", \"-Wall\", \"-Wextra\", \"-Werror\",",
+              "+                    \"-Wno-unused-parameter\", \"-x\", \"c\", \"-\", \"-o\", binary],",
+              "+                   input=model, text=True, check=True)",
+              "+    subprocess.run([binary], timeout=10, check=True)",
+              "",
+          ]
+          Path(sys.argv[1]).write_bytes("\n".join(lines).encode("ascii"))
+          PY
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch_file" | shasum -a 256 -c -
+          git apply --check --whitespace=error "$patch_file"
+          git apply --whitespace=error "$patch_file"
+          python3 -B tools/tests/test-annibale-wifi-tx-report.py
+
+      - name: Prepare XNU and the SDK
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          xnu26/apply.sh
+          xnu26/deps-macos.sh --stage1
+
+      - name: Build XNU headers and support libraries
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          NO_WIFI=1 xnu26/build-macos.sh exporthdrs installhdrs
+          xnu26/deps-macos.sh --stage2
+
+      - name: Build ath12k and verify the radio callback
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          tools/mk-ath12k.sh
+          test -s xnu-deps/build/ath12k/out/ath12k.o
+          grep -Fx lx_os_tx_status xnu-deps/build/ath12k/out/undefined.txt
+          df -h .
+
+      - name: Link and validate the diagnostic kernel
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          xnu26/build-macos.sh
+          image=xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837
+          test -s "$image"
+          file "$image"
+          python3 - "$image" <<'PY'
+          from pathlib import Path
+          import struct
+          import sys
+          image = Path(sys.argv[1]).read_bytes()
+          if struct.unpack_from("<II", image) != (0xfeedfacf, 0x0100000c):
+              sys.exit("Expected a thin arm64 Mach-O kernel")
+          for marker in (b"wifi_tx\0", b"noack_sent=%llu", b"submitted=%llu"):
+              if marker not in image:
+                  sys.exit(f"Missing Wi-Fi diagnostic marker {marker!r}")
+          PY
+          mkdir "$GITHUB_WORKSPACE/result"
+          cp "$image" LICENSE NOTICES.md "$RUNNER_TEMP/wifi-tx-diagnostics.patch" "$GITHUB_WORKSPACE/result/"
+          cd "$GITHUB_WORKSPACE/result"
+          {
+            echo 'K90 v0.3.15 Wi-Fi diagnostics only. This is not a boot or flash image.'
+            printf 'Kernel: %s\nRevision: %s\n' "$KERNEL_REPO" "$KERNEL_REV"
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+          } > BUILD.txt
+          shasum -a 256 mach.development.bcm2837 wifi-tx-diagnostics.patch BUILD.txt LICENSE NOTICES.md > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Save the diagnostic kernel for three days
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: k90-wifi-diagnostics-v0.3.15
+          path: result/
+          if-no-files-found: error
+          retention-days: 3
