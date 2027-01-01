@@ -1,5 +1,5 @@
 name: K90 Wi-Fi diagnostics
-run-name: K90 Wi-Fi diagnostics v3
+run-name: K90 Wi-Fi diagnostics v4 - size probe 2
 
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ jobs:
     env:
       KERNEL_REPO: https://github.com/iola1999/hackios-xnu-kernel-redmi-k90-annibale.git
       KERNEL_REV: '1ddda4fb6aae893c7ec7a99844e220931d760dad'
-      PATCH_SHA256: '86f2dc540d545aa770e595736cb504e1e43606cd649e49828025d24e12cc1ffd'
+      PATCH_SHA256: '9a808786c8861c4dcd02c685d688beb8f4630f7a54648f07e710fb0a3958e3bb'
       HOMEBREW_NO_AUTO_UPDATE: '1'
       GIT_TERMINAL_PROMPT: '0'
     steps:
@@ -68,313 +68,124 @@ jobs:
           python3 - "$patch_file" <<'PY'
           from pathlib import Path
           import sys
-          lines = [
-              "diff --git a/xnu/files/bsd/dev/annibale/annibale_lx.c b/xnu/files/bsd/dev/annibale/annibale_lx.c",
-              "--- a/xnu/files/bsd/dev/annibale/annibale_lx.c",
-              "+++ b/xnu/files/bsd/dev/annibale/annibale_lx.c",
-              "@@ -406,6 +406,9 @@",
-              " static uint32_t lx_queue_in, lx_queue_out;      /* frames put in and taken out, counted from the start */",
-              " static uint64_t lx_queue_dropped;",
-              " static bool lx_sending, lx_draining, lx_queue_sleeping;",
-              "+static struct lx_tx_counts {",
-              "+\tunsigned long long submitted, enetdown, enobufs, other, rejected, copy_failed;",
-              "+} lx_tx;",
-              " ",
-              " static void",
-              " lx_queue_runs(__unused void *parameter, __unused wait_result_t result)",
-              "@@ -422,8 +425,14 @@",
-              " \t\tlx_sending = true;",
-              " \t\tframe = &lx_queue[lx_queue_out % LX_QUEUE];     /* (stays ours until lx_queue_out moves) */",
-              " \t\tlck_mtx_unlock(&lx_queue_lock);",
-              "-\t\tlx_transmit(frame->bytes, frame->length);",
-              "+\t\tint error = lx_transmit(frame->bytes, frame->length);",
-              " \t\tlck_mtx_lock(&lx_queue_lock);",
-              "+\t\tswitch (error) {",
-              "+\t\tcase 0:        lx_tx.submitted++; break;",
-              "+\t\tcase ENETDOWN: lx_tx.enetdown++; break;",
-              "+\t\tcase ENOBUFS:  lx_tx.enobufs++; break;",
-              "+\t\tdefault:       lx_tx.other++; break;",
-              "+\t\t}",
-              " \t\tlx_queue_out++;",
-              " \t\tlx_sending = false;",
-              " \t\tif (lx_draining) {",
-              "@@ -441,11 +450,13 @@",
-              " \tlck_mtx_lock(&lx_queue_lock);",
-              " \tif (length > ANNIBALE_NET_FRAME_MAX || lx_queue_in - lx_queue_out == LX_QUEUE) {",
-              " \t\tlx_queue_dropped++;",
-              "+\t\tlx_tx.rejected++;",
-              " \t\tlck_mtx_unlock(&lx_queue_lock);",
-              " \t\treturn false;",
-              " \t}",
-              " \tframe = &lx_queue[lx_queue_in % LX_QUEUE];",
-              " \tif (mbuf_copydata(packet, 0, length, frame->bytes) != 0) {",
-              "+\t\tlx_tx.copy_failed++;",
-              " \t\tlck_mtx_unlock(&lx_queue_lock);",
-              " \t\treturn false;",
-              " \t}",
-              "@@ -782,6 +793,51 @@",
-              " \treturn 0;",
-              " }",
-              " ",
-              "+static unsigned long long lx_tx_events[LX_TX_EVENT_COUNT];",
-              "+",
-              "+void",
-              "+lx_os_tx_status(enum lx_tx_event event)",
-              "+{",
-              "+\tif ((unsigned)event < LX_TX_EVENT_COUNT) {",
-              "+\t\t__atomic_fetch_add(&lx_tx_events[event], 1, __ATOMIC_RELAXED);",
-              "+\t}",
-              "+}",
-              "+",
-              "+static int",
-              "+annibale_wifi_tx_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,",
-              "+    struct sysctl_req *req)",
-              "+{",
-              "+\tchar text[448];",
-              "+\tunsigned long long events[LX_TX_EVENT_COUNT], flushed;",
-              "+\tunsigned depth, sending;",
-              "+\tstruct lx_tx_counts counts;",
-              "+",
-              "+\tlck_mtx_lock(&lx_queue_lock);",
-              "+\tcounts = lx_tx;",
-              "+\tflushed = lx_queue_dropped - counts.rejected;",
-              "+\tdepth = lx_queue_in - lx_queue_out;",
-              "+\tsending = lx_sending;",
-              "+\tlck_mtx_unlock(&lx_queue_lock);",
-              "+\tfor (unsigned index = 0; index < LX_TX_EVENT_COUNT; index++) {",
-              "+\t\tevents[index] = __atomic_load_n(&lx_tx_events[index], __ATOMIC_RELAXED);",
-              "+\t}",
-              "+\tint length = snprintf(text, sizeof(text),",
-              "+\t    \"depth=%u sending=%u rejected=%llu copy_failed=%llu flushed=%llu \"",
-              "+\t    \"submitted=%llu enetdown=%llu enobufs=%llu other=%llu \"",
-              "+\t    \"acked=%llu noack_sent=%llu unconfirmed=%llu unknown=%llu freed=%llu\",",
-              "+\t    depth, sending, counts.rejected, counts.copy_failed, flushed,",
-              "+\t    counts.submitted, counts.enetdown, counts.enobufs, counts.other,",
-              "+\t    events[LX_TX_ACKED], events[LX_TX_NOACK_SENT], events[LX_TX_UNCONFIRMED],",
-              "+\t    events[LX_TX_UNKNOWN], events[LX_TX_FREED]);",
-              "+\tif (length < 0 || (size_t)length >= sizeof(text)) {",
-              "+\t\treturn EOVERFLOW;",
-              "+\t}",
-              "+\treturn SYSCTL_OUT(req, text, (size_t)length + 1);",
-              "+}",
-              "+",
-              "+SYSCTL_PROC(_kern_annibale, OID_AUTO, wifi_tx, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,",
-              "+    NULL, 0, annibale_wifi_tx_sysctl, \"A\", \"Wi-Fi queue, driver handoff and radio TX status counters\");",
-              "+",
-              " static int",
-              " annibale_wifi_rings_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,",
-              "     struct sysctl_req *req)",
-              "diff --git a/xnu/files/bsd/sys/annibale_lx.h b/xnu/files/bsd/sys/annibale_lx.h",
-              "--- a/xnu/files/bsd/sys/annibale_lx.h",
-              "+++ b/xnu/files/bsd/sys/annibale_lx.h",
-              "@@ -79,6 +79,11 @@",
-              " void\t lx_os_net_attach(const unsigned char *address);\t/* there is a radio, and this is its address */",
-              " void\t lx_os_net_link(int up);\t\t\t\t/* frames can pass now (a network is joined) / no longer */",
-              " void\t lx_os_net_input(const unsigned char *frame, unsigned long length);\t/* an Ethernet frame has arrived */",
-              "+",
-              "+enum lx_tx_event {",
-              "+\tLX_TX_ACKED, LX_TX_NOACK_SENT, LX_TX_UNCONFIRMED, LX_TX_UNKNOWN, LX_TX_FREED, LX_TX_EVENT_COUNT",
-              "+};",
-              "+void\t lx_os_tx_status(enum lx_tx_event event);",
-              " const unsigned char *lx_os_awdl_address(void);",
-              " unsigned lx_os_awdl_services(unsigned char *buffer, unsigned capacity);",
-              " void     lx_os_awdl_hostname(char *label, unsigned capacity);",
-              "diff --git a/wifi/lx/src/lx_80211.c b/wifi/lx/src/lx_80211.c",
-              "--- a/wifi/lx/src/lx_80211.c",
-              "+++ b/wifi/lx/src/lx_80211.c",
-              "@@ -420,9 +420,24 @@",
-              " \t}",
-              " }",
-              " ",
-              "+static void",
-              "+lx_report_tx_status(const struct ieee80211_tx_info *info)",
-              "+{",
-              "+\tif (info == NULL) {",
-              "+\t\tlx_os_tx_status(LX_TX_UNKNOWN);",
-              "+\t} else if (info->flags & IEEE80211_TX_STAT_ACK) {",
-              "+\t\tlx_os_tx_status(LX_TX_ACKED);",
-              "+\t} else if (info->flags & IEEE80211_TX_STAT_NOACK_TRANSMITTED) {",
-              "+\t\tlx_os_tx_status(LX_TX_NOACK_SENT);",
-              "+\t} else {",
-              "+\t\tlx_os_tx_status(LX_TX_UNCONFIRMED);",
-              "+\t}",
-              "+}",
-              "+",
-              " void",
-              " linuxkpi_ieee80211_tx_status(struct ieee80211_hw *hw, struct sk_buff *skb)",
-              " {",
-              "+\tlx_report_tx_status(IEEE80211_SKB_CB(skb));",
-              " \tif (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_TX_OFFCHAN) {",
-              " \t\tlx_tell(\"lx: off-channel %s TX: %u bytes, firmware success %u\\n\",",
-              " \t\t    (skb->data[0] & 0x0c) == 8 ? \"data\" : \"management\", skb->len,",
-              "@@ -437,6 +452,7 @@",
-              " linuxkpi_ieee80211_tx_status_ext(struct ieee80211_hw *hw, struct ieee80211_tx_status *status)",
-              " {",
-              " \tif (status->skb != NULL) {",
-              "+\t\tlx_report_tx_status(status->info);",
-              " \t\thandshake_sent(status->skb, status->info != NULL && (status->info->flags & IEEE80211_TX_STAT_ACK) ?",
-              " \t\t    \"was acknowledged\" : \"WAS NOT ACKNOWLEDGED\");",
-              " \t\tdev_kfree_skb_any(status->skb);",
-              "@@ -446,6 +462,9 @@",
-              " void",
-              " linuxkpi_ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *skb, int status)",
-              " {",
-              "+\tif (skb != NULL) {",
-              "+\t\tlx_os_tx_status(LX_TX_FREED);",
-              "+\t}",
-              " \thandshake_sent(skb, \"WAS DROPPED by the driver\");",
-              " \tdev_kfree_skb_any(skb);",
-              " }",
-              "diff --git a/tools/tests/test-annibale-wifi-tx-report.py b/tools/tests/test-annibale-wifi-tx-report.py",
-              "new file mode 100644",
-              "--- /dev/null",
-              "+++ b/tools/tests/test-annibale-wifi-tx-report.py",
-              "@@ -0,0 +1,140 @@",
-              "+from pathlib import Path",
-              "+import subprocess",
-              "+import tempfile",
-              "+",
-              "+root = Path(__file__).resolve().parents[2]",
-              "+bridge = (root / \"xnu/files/bsd/dev/annibale/annibale_lx.c\").read_text()",
-              "+header = (root / \"xnu/files/bsd/sys/annibale_lx.h\").read_text()",
-              "+radio = (root / \"wifi/lx/src/lx_80211.c\").read_text()",
-              "+",
-              "+",
-              "+def section(source, start, stop):",
-              "+    offset = source.index(start)",
-              "+    return source[offset:source.index(stop, offset)]",
-              "+",
-              "+",
-              "+model = r'''",
-              "+#include <assert.h>",
-              "+#include <errno.h>",
-              "+#include <setjmp.h>",
-              "+#include <stdbool.h>",
-              "+#include <stdint.h>",
-              "+#include <stdio.h>",
-              "+#include <string.h>",
-              "+",
-              "+#ifndef __unused",
-              "+#define __unused __attribute__((unused))",
-              "+#endif",
-              "+#define LCK_MTX_DECLARE(name, group) int name",
-              "+#define ANNIBALE_NET_FRAME_MAX 1514",
-              "+#define LCK_SLEEP_DEFAULT 0",
-              "+#define THREAD_UNINT 0",
-              "+#define SYSCTL_OUT(req, text, length) publish(req, text, length)",
-              "+typedef const uint8_t *mbuf_t;",
-              "+typedef const void *event_t;",
-              "+typedef int wait_result_t;",
-              "+struct sysctl_oid { int unused; };",
-              "+struct sysctl_req { char value[448]; };",
-              "+static jmp_buf idle;",
-              "+static unsigned accepted, released, woken;",
-              "+static int outcomes[] = {0, ENETDOWN, ENOBUFS, EIO};",
-              "+static void lck_mtx_lock(int *lock) { assert(!(*lock)++); }",
-              "+static void lck_mtx_unlock(int *lock) { assert(!--*lock); }",
-              "+static void thread_wakeup(event_t event) { assert(event); woken++; }",
-              "+static void lck_mtx_sleep(int *lock, int mode, event_t event, int how) {",
-              "+    assert(*lock && event && !mode && !how);",
-              "+    lck_mtx_unlock(lock);",
-              "+    longjmp(idle, 1);",
-              "+}",
-              "+static int mbuf_copydata(mbuf_t packet, size_t offset, size_t length, void *dest) {",
-              "+    if (!packet) return EINVAL;",
-              "+    memcpy(dest, packet + offset, length);",
-              "+    return 0;",
-              "+}",
-              "+static int lx_transmit(const unsigned char *frame, unsigned long length);",
-              "+static void annibale_net_link_state(bool up) { assert(!up); }",
-              "+''' + section(header, 'enum lx_tx_event {', 'void\\t lx_os_tx_status')",
-              "+model += section(bridge, '#define LX_QUEUE', 'static struct annibale_net_link')",
-              "+model += section(bridge, 'void\\nlx_os_net_link(', 'void\\nlx_os_net_input(')",
-              "+model += r'''",
-              "+static int publish(struct sysctl_req *req, const char *text, size_t length) {",
-              "+    assert(!lx_queue_lock && length == strlen(text) + 1 && length <= sizeof(req->value));",
-              "+    memcpy(req->value, text, length);",
-              "+    return 0;",
-              "+}",
-              "+''' + section(bridge, 'static unsigned long long lx_tx_events', 'SYSCTL_PROC(_kern_annibale, OID_AUTO, wifi_tx,')",
-              "+model += r'''",
-              "+static int lx_transmit(const unsigned char *frame, unsigned long length) {",
-              "+    assert(!lx_queue_lock && lx_sending && accepted < 4);",
-              "+    assert(length == 1514 && frame[0] == accepted && frame[length - 1] == 42);",
-              "+    return outcomes[accepted++];",
-              "+}",
-              "+struct ieee80211_hw { int unused; };",
-              "+struct ieee80211_tx_info { unsigned flags; };",
-              "+struct sk_buff { struct ieee80211_tx_info info; unsigned len; uint8_t data[1]; };",
-              "+struct ieee80211_tx_status { struct sk_buff *skb; struct ieee80211_tx_info *info; };",
-              "+#define IEEE80211_SKB_CB(packet) (&(packet)->info)",
-              "+#define IEEE80211_TX_STAT_ACK 1",
-              "+#define IEEE80211_TX_STAT_NOACK_TRANSMITTED 2",
-              "+#define IEEE80211_TX_CTL_TX_OFFCHAN 4",
-              "+#define lx_tell(...) ((void)0)",
-              "+#define handshake_sent(...) ((void)0)",
-              "+static void dev_kfree_skb_any(struct sk_buff *packet) { if (packet) released++; }",
-              "+''' + section(radio, 'static void\\nlx_report_tx_status(', 'void\\nlinuxkpi_ieee80211_beacon_loss(')",
-              "+model += r'''",
-              "+int main(void) {",
-              "+    static struct lx_frame frames[LX_QUEUE];",
-              "+    uint8_t packet[1514] = {0};",
-              "+    struct sysctl_req req = {0};",
-              "+    lx_queue = frames;",
-              "+    lx_link_attached = true;",
-              "+    lx_queue_in = lx_queue_out = UINT32_MAX - 1;",
-              "+    packet[1513] = 42;",
-              "+    for (unsigned index = 0; index < 4; index++) {",
-              "+        packet[0] = index;",
-              "+        assert(lx_link_transmit(packet, sizeof(packet)));",
-              "+    }",
-              "+    if (setjmp(idle) == 0) lx_queue_runs(NULL, 0);",
-              "+    assert(accepted == 4 && lx_queue_in == lx_queue_out && !lx_sending);",
-              "+    assert(!lx_link_transmit(NULL, sizeof(packet)));",
-              "+    assert(!lx_link_transmit(packet, sizeof(packet) + 1));",
-              "+    for (unsigned index = 0; index < LX_QUEUE; index++) {",
-              "+        assert(lx_link_transmit(packet, sizeof(packet)));",
-              "+    }",
-              "+    assert(!lx_link_transmit(packet, sizeof(packet)));",
-              "+    assert(annibale_wifi_tx_sysctl(NULL, NULL, 0, &req) == 0);",
-              "+    assert(strstr(req.value, \"depth=256 sending=0 rejected=2 copy_failed=1 flushed=0 \"));",
-              "+    lx_os_net_link(false);",
-              "+    struct sk_buff buffer = {.info.flags = IEEE80211_TX_STAT_ACK};",
-              "+    struct ieee80211_tx_status event = {&buffer, &buffer.info};",
-              "+    linuxkpi_ieee80211_tx_status(NULL, &buffer);",
-              "+    buffer.info.flags = IEEE80211_TX_STAT_NOACK_TRANSMITTED;",
-              "+    linuxkpi_ieee80211_tx_status_ext(NULL, &event);",
-              "+    buffer.info.flags = 0;",
-              "+    linuxkpi_ieee80211_tx_status_ext(NULL, &event);",
-              "+    event.info = NULL;",
-              "+    linuxkpi_ieee80211_tx_status_ext(NULL, &event);",
-              "+    event.skb = NULL;",
-              "+    linuxkpi_ieee80211_tx_status_ext(NULL, &event);",
-              "+    linuxkpi_ieee80211_free_txskb(NULL, &buffer, 0);",
-              "+    assert(released == 5);",
-              "+    lx_os_tx_status(LX_TX_EVENT_COUNT);",
-              "+    assert(annibale_wifi_tx_sysctl(NULL, NULL, 0, &req) == 0);",
-              "+    assert(!strcmp(req.value, \"depth=0 sending=0 rejected=2 copy_failed=1 flushed=256 \"",
-              "+        \"submitted=1 enetdown=1 enobufs=1 other=1 \"",
-              "+        \"acked=1 noack_sent=1 unconfirmed=1 unknown=1 freed=1\"));",
-              "+    memset(&lx_tx, 0xff, sizeof(lx_tx));",
-              "+    lx_queue_dropped = UINT64_MAX - 1;",
-              "+    memset(lx_tx_events, 0xff, sizeof(lx_tx_events));",
-              "+    assert(annibale_wifi_tx_sysctl(NULL, NULL, 0, &req) == 0);",
-              "+    assert(strstr(req.value, \"freed=18446744073709551615\"));",
-              "+    puts(\"Wi-Fi TX report: queue, wraparound, errors, callbacks and bounds passed\");",
-              "+}",
-              "+'''",
-              "+",
-              "+with tempfile.TemporaryDirectory() as temp:",
-              "+    binary = Path(temp) / \"wifi-tx-report\"",
-              "+    subprocess.run([\"cc\", \"-std=gnu11\", \"-Wall\", \"-Wextra\", \"-Werror\",",
-              "+                    \"-Wno-unused-parameter\", \"-x\", \"c\", \"-\", \"-o\", binary],",
-              "+                   input=model, text=True, check=True)",
-              "+    subprocess.run([binary], timeout=10, check=True)",
-              "",
-          ]
-          Path(sys.argv[1]).write_bytes("\n".join(lines).encode("ascii"))
+          import base64
+          import gzip
+          compressed_patch = b"""
+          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
+          QSVfld1AM17e/P8BIhzk0X9pAAA=
+          """
+          Path(sys.argv[1]).write_bytes(gzip.decompress(base64.b64decode(compressed_patch)))
           PY
           printf '%s  %s\n' "$PATCH_SHA256" "$patch_file" | shasum -a 256 -c -
+          printf '%s\n' 'wifi/lx/patches/*.patch whitespace=-space-before-tab,-blank-at-eol,-blank-at-eof' 'wifi/lx/ath12k/patches/*.patch whitespace=-space-before-tab,-blank-at-eol,-blank-at-eof' >> .git/info/attributes
           git apply --check --whitespace=error "$patch_file"
           git apply --whitespace=error "$patch_file"
           python3 -B tools/tests/test-annibale-wifi-tx-report.py
@@ -420,7 +231,11 @@ jobs:
           tools/mk-ath12k.sh
           grep -Fq 'The P2P interface owns its scan link until remove_interface.' xnu-deps/build/ath12k/src/ath12k/mac.c
           test -s xnu-deps/build/ath12k/out/ath12k.o
-          grep -Fx lx_os_tx_status xnu-deps/build/ath12k/out/undefined.txt
+          for symbol in lx_os_tx_status lx_os_wifi_sample lx_os_wifi_count; do
+            grep -Fx "$symbol" xnu-deps/build/ath12k/out/undefined.txt
+          done
+          grep -Fq 'lx_probe_tag' xnu-deps/build/ath12k/src/ath12k/wifi7/dp_tx.c
+          grep -Fq 'lx_probe_tag' xnu-deps/build/ath12k/freebsd/sys/compat/linuxkpi/common/include/linux/skbuff.h
           df -h .
 
       - name: Link and validate the diagnostic kernel
@@ -438,7 +253,8 @@ jobs:
           image = Path(sys.argv[1]).read_bytes()
           if struct.unpack_from("<II", image) != (0xfeedfacf, 0x0100000c):
               sys.exit("Expected a thin arm64 Mach-O kernel")
-          for marker in (b"wifi_tx\0", b"noack_sent=%llu", b"submitted=%llu"):
+          for marker in (b"wifi_tx\0", b"noack_sent=%llu", b"submitted=%llu", b"wifi_probe_port\0", b"wifi_path4\0", b"wifi_path6\0",
+                         b"wifi_done4\0", b"wifi_done6\0", b"wifi_check4\0", b"wifi_check6\0"):
               if marker not in image:
                   sys.exit(f"Missing Wi-Fi diagnostic marker {marker!r}")
           PY
@@ -446,7 +262,7 @@ jobs:
           cp "$image" LICENSE NOTICES.md "$RUNNER_TEMP/wifi-tx-diagnostics.patch" "$GITHUB_WORKSPACE/result/"
           cd "$GITHUB_WORKSPACE/result"
           {
-            echo 'K90 v0.3.15 Wi-Fi diagnostics only. This is not a boot or flash image.'
+            echo 'K90 v0.3.15 Wi-Fi size probe 2 (workflow v4). This is not a boot or flash image.'
             printf 'Kernel: %s\nRevision: %s\n' "$KERNEL_REPO" "$KERNEL_REV"
             xcodebuild -version
             xcrun --sdk iphoneos --show-sdk-version
@@ -457,7 +273,7 @@ jobs:
       - name: Save the diagnostic kernel for three days
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: k90-wifi-diagnostics-v0.3.15
+          name: k90-wifi-size-v2-v0.3.15
           path: result/
           if-no-files-found: error
           retention-days: 3
